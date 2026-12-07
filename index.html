@@ -953,7 +953,8 @@
 
     let appData = null;
     let currentUser = null; // { role: 'admin' | 'partner', partnerId?, name }
-    let cloudConfig = { url: '', secret: '' };
+    const DEFAULT_CLOUD_URL = 'https://gym-partners-2bfa6-default-rtdb.firebaseio.com';
+    let cloudConfig = { url: DEFAULT_CLOUD_URL, secret: '' };
     let activeTab = 'dashboard';
     let selectedBodyPart = 'all';
     let selectedExpenseCat = 'all';
@@ -1901,7 +1902,12 @@
     function buildShareableAppUrl() {
       const base = window.location.href.split('?')[0].split('#')[0];
       if (getCloudEndpoint()) {
-        const encoded = btoa(JSON.stringify({ url: cloudConfig.url.trim(), secret: cloudConfig.secret.trim() }));
+        const curUrl = normalizeCloudUrl(cloudConfig.url);
+        const curSec = (cloudConfig.secret || '').trim();
+        if (curUrl === DEFAULT_CLOUD_URL && !curSec) {
+          return base;
+        }
+        const encoded = btoa(JSON.stringify({ url: curUrl, secret: curSec }));
         return `${base}?cloud=${encodeURIComponent(encoded)}`;
       }
       return base;
@@ -2496,7 +2502,12 @@
     async function initApp() {
       const savedCloud = safeGet(CLOUD_CFG_KEY);
       if (savedCloud) {
-        try { cloudConfig = JSON.parse(savedCloud); } catch (e) { cloudConfig = { url: '', secret: '' }; }
+        try {
+          const parsedCloud = JSON.parse(savedCloud);
+          if (parsedCloud && parsedCloud.url) {
+            cloudConfig = parsedCloud;
+          }
+        } catch (e) { cloudConfig = { url: DEFAULT_CLOUD_URL, secret: '' }; }
       }
       checkUrlCloudParam();
 
