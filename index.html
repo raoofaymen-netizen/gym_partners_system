@@ -117,6 +117,12 @@ th { color: var(--muted); font-weight: 700; font-size: 11.5px; }
   padding: 10px 16px; border-radius: 12px; font-size: 13px; font-weight: 700;
   box-shadow: 0 10px 30px rgba(0,0,0,0.45);
 }
+  .lamp { display:inline-block; width:12px; height:12px; border-radius:50%; flex-shrink:0; }
+  .lamp-green { background:#22c55e; box-shadow:0 0 8px rgba(34,197,94,0.85); }
+  .lamp-red { background:#ef4444; box-shadow:0 0 8px rgba(239,68,68,0.8); }
+  .lamp-yellow { background:#facc15; box-shadow:0 0 8px rgba(250,204,21,0.8); }
+  .pill-btn { padding:6px 10px; border-radius:999px; border:1px solid var(--border); background:rgba(15,23,42,0.55); color:var(--text); font-size:12px; font-weight:700; cursor:pointer; }
+  .pill-btn.active { background:var(--primary); color:#052e16; border-color:var(--primary); }
 </style>
 </head>
 <body>
@@ -137,11 +143,19 @@ function getLocalDateStr(d = new Date()) {
   const dt = (d instanceof Date) ? d : new Date(d);
   return dt.getFullYear() + '-' + String(dt.getMonth() + 1).padStart(2, '0') + '-' + String(dt.getDate()).padStart(2, '0');
 }
+const APP_VERSION = '1.7';
 let CONFIG = loadConfig();
 let _MGR_REQUESTS = [];
 let _MGR_NOTICES = [];
+let _MGR_PUNCHES = [];
 let _MGR_REQ_FILTER = 'pending';
+let _MGR_ADMIN_SUB = 'reqs';
 let _MGR_STORY_COACH = 'all';
+let _MGR_TEAM_FILTER = 'all';
+let _MGR_SELECTED_COACH = '';
+let _MGR_ACTION_MODE = 'penalty';
+let _MGR_PEN_DAYS = 0.5;
+let _MGR_SUMMARY_DATE = '';
 
 function isNoticeInActiveCycle(n, d) {
   if (!n || !d) return false;
@@ -158,7 +172,14 @@ function loadConfig() {
   const q = new URLSearchParams(location.search);
   if (q.get('g')) { saved.provider = 'gist'; saved.gistId = q.get('g').trim(); }
   if (q.get('fb')) { saved.provider = 'firebase'; saved.firebaseUrl = q.get('fb').trim(); }
-  if (q.get('c')) saved.coachKey = q.get('c').trim();
+  if (q.get('c')) {
+    const newKey = q.get('c').trim();
+    if (saved.coachKey && saved.coachKey !== newKey) {
+      saved.pin = '';
+      try { localStorage.removeItem(CACHE_KEY); } catch (e) {}
+    }
+    saved.coachKey = newKey;
+  }
   return Object.assign(def, saved);
 }
 
@@ -306,11 +327,23 @@ async function loginAndSync(silent = false) {
       if (isMgr) {
         _MGR_REQUESTS = Array.isArray(COACH_DATA.requests) ? [...COACH_DATA.requests] : [];
         _MGR_NOTICES = Array.isArray(COACH_DATA.notices) ? [...COACH_DATA.notices] : [];
-        if (!['mgr_reqs', 'mgr_notice', 'mgr_story'].includes(ACTIVE_TAB)) ACTIVE_TAB = 'mgr_reqs';
+        if (!['mgr_team', 'mgr_admin', 'mgr_summary'].includes(ACTIVE_TAB)) ACTIVE_TAB = 'mgr_team';
       }
       if (liveFb && COACH_DATA && COACH_DATA.coach && COACH_DATA.coach.key) {
-        const rRes = await fetch(liveFb + '/fit_lift_coach_requests.json', { cache: 'no-store' });
-        if (rRes.ok) {
+        const [rRes, pRes] = await Promise.all([
+          fetch(liveFb + '/fit_lift_coach_requests.json', { cache: 'no-store' }).catch(() => ({ ok: false })),
+          isMgr ? fetch(liveFb + '/fit_lift_mobile_punches.json', { cache: 'no-store' }).catch(() => ({ ok: false })) : Promise.resolve({ ok: false })
+        ]);
+        if (isMgr && pRes && pRes.ok) {
+          try {
+            const pObj = await pRes.json();
+            if (pObj && typeof pObj === 'object') {
+              _MGR_PUNCHES = (Array.isArray(pObj) ? pObj : Object.values(pObj)).filter(x => x && x.id);
+              COACH_DATA._cachedPunches = _MGR_PUNCHES.slice(-300);
+            }
+          } catch (ep) {}
+        }
+        if (rRes && rRes.ok) {
           const rObj = await rRes.json();
           if (rObj && typeof rObj === 'object') {
             const allItems = (Array.isArray(rObj) ? rObj : Object.values(rObj)).filter(x => x && x.id);
@@ -490,7 +523,7 @@ function renderLogin() {
           <span class="fl" style="font-size:24px">FL</span>
           <span class="sub" style="font-size:10px">COACH</span>
         </div>
-        <h2 style="margin:0 0 4px;font-size:20px">تطبيق كباتن Fit &amp; Lift <span class="badge b-green" style="font-size:10px">v1.6</span></h2>
+        <h2 style="margin:0 0 4px;font-size:20px">تطبيق كباتن Fit &amp; Lift <span class="badge b-green" style="font-size:10px">v1.7</span></h2>
         <div class="muted" style="margin-bottom:16px">سجّل دخولك بكود الـ PIN الخاص بك لمتابعة بياناتك وطلباتك</div>
 
         <div style="text-align:right">
@@ -1040,6 +1073,43 @@ function renderCheckinTab() {
     </div>`;
 }
 
+function formatPenDays(d) {
+  const n = Number(d || 0);
+  if (n === 0.25) return 'ربع يوم';
+  if (n === 0.5) return 'نص يوم';
+  if (n === 1) return 'يوم كامل';
+  if (n === 2) return 'يومين';
+  if (n === 3) return '3 أيام';
+  return n + ' يوم';
+}
+
+function getCoachDayStatus(coach, dateStr) {
+  const dt = dateStr || getLocalDateStr();
+  const cKey = String(coach.key || '');
+  const cId = String(coach.coachId || '');
+  const dayPunches = (_MGR_PUNCHES || [])
+    .filter(p => p && String(p.date || '').slice(0, 10) === dt && (String(p.coachKey || '') === cKey || (cId && String(p.coachId || '') === cId)))
+    .sort((a, b) => (Number(a.epochMs || 0) - Number(b.epochMs || 0)) || String(a.time || '').localeCompare(String(b.time || '')));
+
+  if (dayPunches.length > 0) {
+    const firstIn = (dayPunches.find(p => p.kind === 'in') || {}).time || '';
+    const lastOut = ([...dayPunches].reverse().find(p => p.kind === 'out') || {}).time || '';
+    const lastP = dayPunches[dayPunches.length - 1];
+    if (lastP.kind === 'in') {
+      return { state: 'in_shift', lamp: 'lamp-green', emoji: '🟢', label: 'في الشيفت', firstIn, lastOut, timeText: 'دخول ' + (firstIn || lastP.time || '') };
+    }
+    return { state: 'ended', lamp: 'lamp-red', emoji: '🔴', label: 'انتهى الشيفت', firstIn, lastOut, timeText: (firstIn || '—') + ' ← ' + (lastOut || lastP.time || '') };
+  }
+
+  const leaves = (COACH_DATA && Array.isArray(COACH_DATA.approvedLeaves)) ? COACH_DATA.approvedLeaves : [];
+  const hasHrLeave = leaves.some(lv => String(lv.date || '').slice(0, 10) === dt && (String(lv.coachKey || '') === cKey || (cId && String(lv.coachId || '') === cId)));
+  const hasReqLeave = (_MGR_REQUESTS || []).some(r => r && r.status === 'approved' && (r.type === 'approved_leave' || r.type === 'unpaid_excused_leave') && String(r.date || '').slice(0, 10) === dt && String(r.coachKey || '') === cKey);
+  if (hasHrLeave || hasReqLeave) {
+    return { state: 'leave', lamp: 'lamp-yellow', emoji: '🟡', label: 'إجازة', firstIn: '', lastOut: '', timeText: 'إجازة معتمدة' };
+  }
+  return { state: 'absent', lamp: 'lamp-yellow', emoji: '🟡', label: 'لم يبصم', firstIn: '', lastOut: '', timeText: 'لم يسجل بصمة' };
+}
+
 async function acknowledgeCoachNotice(noticeId) {
   if (!COACH_DATA || !Array.isArray(COACH_DATA.notices)) return;
   const n = COACH_DATA.notices.find(x => x.id === noticeId);
@@ -1096,29 +1166,30 @@ async function decideCoachRequestFromMobile(reqId, decision) {
   showToast('⚠️ تعذر الاتصال بالإنترنت — أعد المحاولة عند توفر النت');
 }
 
-async function sendNoticeFromMobile() {
+async function sendCoachAdminActionFromMobile(mode) {
   if (!COACH_DATA) return;
-  const sel = document.getElementById('mgr-ntc-coach');
-  const opt = sel && sel.options[sel.selectedIndex];
-  const targetCoachKey = sel ? sel.value : '';
-  const targetCoachId = opt ? (opt.getAttribute('data-cid') || '') : '';
-  const coachName = opt ? (opt.getAttribute('data-name') || '') : '';
-  const severity = document.getElementById('mgr-ntc-sev')?.value || 'warn';
-  const kpiAxis = document.getElementById('mgr-ntc-axis')?.value || 'عام / الالتزام والسلوك';
-  const date = document.getElementById('mgr-ntc-date')?.value || getLocalDateStr();
-  const reason = (document.getElementById('mgr-ntc-reason')?.value || '').trim();
-  if (!targetCoachKey || !reason) { showToast('اختر الكابتن واكتب السبب أولاً'); return; }
+  const coaches = Array.isArray(COACH_DATA.coachesList) ? COACH_DATA.coachesList : [];
+  const co = coaches.find(x => String(x.key) === String(_MGR_SELECTED_COACH));
+  if (!co) { showToast('اختر الكابتن أولاً'); return; }
+
+  const isPenalty = mode === 'penalty';
+  const severity = isPenalty ? 'penalty' : (document.getElementById('mgr-act-sev')?.value || 'warn');
+  const penaltyDays = isPenalty ? Number(_MGR_PEN_DAYS || 0.5) : 0;
+  const kpiAxis = isPenalty ? 'جزاء إداري / خصم أيام' : (document.getElementById('mgr-act-axis')?.value || 'عام / الالتزام والسلوك');
+  const reason = (document.getElementById('mgr-act-reason')?.value || '').trim();
+  if (!reason) { showToast('اكتب السبب أولاً'); return; }
 
   const notice = {
     id: 'ntc_' + Date.now() + '_' + Math.floor(Math.random() * 1000),
     recordType: 'manager_notice',
-    targetCoachKey,
-    targetCoachId,
-    coachName,
+    targetCoachKey: String(co.key),
+    targetCoachId: String(co.coachId || ''),
+    coachName: String(co.name || ''),
     severity,
+    penaltyDays,
     kpiAxis,
     reason,
-    date,
+    date: getLocalDateStr(),
     cycleMonth: COACH_DATA.cycleMonth || '',
     cycleFrom: COACH_DATA.cycleFrom || '',
     cycleTo: COACH_DATA.cycleTo || '',
@@ -1140,101 +1211,308 @@ async function sendNoticeFromMobile() {
     _MGR_NOTICES.unshift(notice);
     COACH_DATA.notices = _MGR_NOTICES;
     try { localStorage.setItem(CACHE_KEY, JSON.stringify(COACH_DATA)); } catch (e) {}
-    const rEl = document.getElementById('mgr-ntc-reason');
+    const rEl = document.getElementById('mgr-act-reason');
     if (rEl) rEl.value = '';
-    showToast(`✅ تم إرسال ${severity === 'praise' ? 'الإشادة' : (severity === 'violation' ? 'المخالفة' : 'لفت النظر')} إلى قصة شهر ${coachName}`);
-    ACTIVE_TAB = 'mgr_story';
+    showToast(isPenalty
+      ? `⚖️ تم إرسال جزاء (${formatPenDays(penaltyDays)}) لـ ${co.name} — سيظهر في حسابه ويُخصم في الـ HR`
+      : `✅ تم إرسال ${severity === 'praise' ? 'الإشادة' : (severity === 'violation' ? 'المخالفة' : 'لفت النظر')} إلى حساب ${co.name}`);
     render();
   } catch (e) {
     showToast('❌ تعذر الإرسال للسحابة: ' + e.message);
   }
 }
 
-function renderManagerReqsTab() {
+function buildDailySummaryText(dateStr) {
+  const dt = dateStr || _MGR_SUMMARY_DATE || getLocalDateStr();
+  const coaches = (COACH_DATA && Array.isArray(COACH_DATA.coachesList)) ? COACH_DATA.coachesList : [];
+  const rows = coaches.map(co => ({ co, st: getCoachDayStatus(co, dt) }));
+  const inCnt = rows.filter(x => x.st.state === 'in_shift').length;
+  const endCnt = rows.filter(x => x.st.state === 'ended').length;
+  const offCnt = rows.filter(x => x.st.state === 'leave' || x.st.state === 'absent').length;
+  const lines = [
+    `📊 *ملخص حضور وانصراف ${COACH_DATA.gymName || 'Fit & Lift'} — ${dt}*`,
+    `🟢 في الشيفت: ${inCnt} | 🔴 انتهى: ${endCnt} | 🟡 إجازة/لم يبصم: ${offCnt}`,
+    ''
+  ];
+  rows.forEach(({ co, st }) => {
+    lines.push(`${st.emoji} ${co.name}: ${st.timeText}`);
+  });
+  return lines.join('\n');
+}
+
+function copyDailySummary() {
+  const txt = buildDailySummaryText(_MGR_SUMMARY_DATE || getLocalDateStr());
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(txt).then(() => showToast('📋 تم نسخ ملخص اليوم')).catch(() => showToast('تعذر النسخ'));
+  }
+}
+
+function shareDailySummaryWhatsApp() {
+  const txt = buildDailySummaryText(_MGR_SUMMARY_DATE || getLocalDateStr());
+  const waNum = (COACH_DATA.ownerWhatsapp || '201155433352').replace(/[^0-9]/g, '');
+  window.open(`https://wa.me/${waNum}?text=${encodeURIComponent(txt)}`, '_blank');
+}
+
+function renderManagerTeamTab() {
+  const today = getLocalDateStr();
+  const coaches = (COACH_DATA && Array.isArray(COACH_DATA.coachesList)) ? COACH_DATA.coachesList : [];
+  const axes = (COACH_DATA && Array.isArray(COACH_DATA.kpiAxes)) ? COACH_DATA.kpiAxes : [];
+  const enriched = coaches.map(co => ({ co, st: getCoachDayStatus(co, today) }));
+
+  const inCnt = enriched.filter(x => x.st.state === 'in_shift').length;
+  const endCnt = enriched.filter(x => x.st.state === 'ended').length;
+  const offCnt = enriched.filter(x => x.st.state === 'leave' || x.st.state === 'absent').length;
+
+  const filtered = _MGR_TEAM_FILTER === 'all'
+    ? enriched
+    : (_MGR_TEAM_FILTER === 'off'
+      ? enriched.filter(x => x.st.state === 'leave' || x.st.state === 'absent')
+      : enriched.filter(x => x.st.state === _MGR_TEAM_FILTER));
+
+  const selCo = coaches.find(x => String(x.key) === String(_MGR_SELECTED_COACH));
+  const penOptions = [
+    { v: 0.25, lbl: 'ربع يوم' },
+    { v: 0.5, lbl: 'نص يوم' },
+    { v: 1, lbl: 'يوم' },
+    { v: 2, lbl: 'يومين' },
+    { v: 3, lbl: '3 أيام' }
+  ];
+
+  return `
+    <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:10px">
+      <div class="stat-box" style="padding:10px;text-align:center;cursor:pointer;border-color:${_MGR_TEAM_FILTER==='in_shift'?'#22c55e':'var(--border)'}" onclick="_MGR_TEAM_FILTER=(_MGR_TEAM_FILTER==='in_shift'?'all':'in_shift');render()">
+        <div style="font-size:18px;font-weight:900;color:#4ade80">${inCnt}</div>
+        <div class="muted" style="font-size:11px">🟢 في الشيفت</div>
+      </div>
+      <div class="stat-box" style="padding:10px;text-align:center;cursor:pointer;border-color:${_MGR_TEAM_FILTER==='ended'?'#ef4444':'var(--border)'}" onclick="_MGR_TEAM_FILTER=(_MGR_TEAM_FILTER==='ended'?'all':'ended');render()">
+        <div style="font-size:18px;font-weight:900;color:#f87171">${endCnt}</div>
+        <div class="muted" style="font-size:11px">🔴 انتهى</div>
+      </div>
+      <div class="stat-box" style="padding:10px;text-align:center;cursor:pointer;border-color:${_MGR_TEAM_FILTER==='off'?'#facc15':'var(--border)'}" onclick="_MGR_TEAM_FILTER=(_MGR_TEAM_FILTER==='off'?'all':'off');render()">
+        <div style="font-size:18px;font-weight:900;color:#fde047">${offCnt}</div>
+        <div class="muted" style="font-size:11px">🟡 إجازة/لم يبصم</div>
+      </div>
+    </div>
+
+    ${selCo ? `
+      <div class="card" style="border-color:rgba(250,204,21,0.65);background:rgba(30,41,59,0.92)">
+        <div class="card-title">
+          <span>⚡ إجراء سريع لـ: <strong style="color:#facc15">${esc(selCo.name)}</strong></span>
+          <button class="btn btn-sm" onclick="_MGR_SELECTED_COACH='';render()">✖ إغلاق</button>
+        </div>
+        <div class="grid-2" style="margin-bottom:10px">
+          <button class="btn btn-sm ${_MGR_ACTION_MODE==='penalty'?'btn-primary':''}" onclick="_MGR_ACTION_MODE='penalty';render()">⚖️ إرسال جزاء</button>
+          <button class="btn btn-sm ${_MGR_ACTION_MODE==='notice'?'btn-primary':''}" onclick="_MGR_ACTION_MODE='notice';render()">📌 لفت نظر / إشادة</button>
+        </div>
+
+        ${_MGR_ACTION_MODE === 'penalty' ? `
+          <label class="label">اختر مدة الجزاء (تُخصم تلقائياً في الـ HR)</label>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">
+            ${penOptions.map(o => `<button class="pill-btn ${Number(_MGR_PEN_DAYS)===o.v?'active':''}" onclick="_MGR_PEN_DAYS=${o.v};render()">${o.lbl}</button>`).join('')}
+          </div>
+          <label class="label">سبب الجزاء</label>
+          <textarea id="mgr-act-reason" rows="2" class="input" placeholder="اكتب سبب الجزاء بوضوح (يظهر للكابتن وفي الـ HR)..."></textarea>
+          <button class="btn btn-primary btn-block" style="margin-top:10px;padding:11px;background:#ef4444;border-color:#ef4444;color:#fff" onclick="sendCoachAdminActionFromMobile('penalty')">⚖️ اعتماد وإرسال جزاء (${formatPenDays(_MGR_PEN_DAYS)})</button>
+        ` : `
+          <label class="label">النوع</label>
+          <select id="mgr-act-sev">
+            <option value="warn">⚠️ لفت نظر</option>
+            <option value="violation">🚨 مخالفة / إنذار</option>
+            <option value="praise">🌟 إشادة وتقدير</option>
+          </select>
+          <label class="label">بند الـ KPI المرتبط</label>
+          <select id="mgr-act-axis">
+            <option value="عام / الالتزام والسلوك">عام / الالتزام والسلوك</option>
+            ${axes.map(ax => `<option value="${esc(ax.name)}">${esc(ax.name)}</option>`).join('')}
+          </select>
+          <label class="label">السبب والتفاصيل</label>
+          <textarea id="mgr-act-reason" rows="2" class="input" placeholder="اكتب السبب بوضوح لتوثيقه في قصة الشهر والـ KPI..."></textarea>
+          <button class="btn btn-primary btn-block" style="margin-top:10px;padding:11px" onclick="sendCoachAdminActionFromMobile('notice')">📤 إرسال لقصة ${esc(selCo.name)}</button>
+        `}
+      </div>
+    ` : ''}
+
+    <div class="card">
+      <div class="card-title">
+        <span>👥 الكباتن اليوم (${today})</span>
+        ${_MGR_TEAM_FILTER !== 'all' ? `<button class="btn btn-sm" onclick="_MGR_TEAM_FILTER='all';render()">عرض الكل</button>` : `<span class="muted">اضغط على أي كابتن لإجراء سريع</span>`}
+      </div>
+      ${filtered.length ? filtered.map(({ co, st }) => `
+        <div onclick="_MGR_SELECTED_COACH='${esc(co.key)}';render()" style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:11px 10px;margin-bottom:6px;border-radius:10px;cursor:pointer;background:${String(_MGR_SELECTED_COACH)===String(co.key)?'rgba(250,204,21,0.14)':'rgba(15,23,42,0.5)'};border:1px solid ${String(_MGR_SELECTED_COACH)===String(co.key)?'rgba(250,204,21,0.55)':'var(--border)'}">
+          <div style="display:flex;align-items:center;gap:10px">
+            <span class="lamp ${st.lamp}"></span>
+            <div>
+              <div style="font-weight:800;font-size:14px">${esc(co.name)}</div>
+              <div class="muted" style="font-size:11.5px">${esc(st.label)} • ${esc(st.timeText)}</div>
+            </div>
+          </div>
+          <span class="badge ${st.state==='in_shift'?'b-green':(st.state==='ended'?'b-red':'b-yellow')}">${st.emoji} إجراء</span>
+        </div>
+      `).join('') : '<div class="muted" style="text-align:center;padding:14px">لا يوجد كباتن في هذا الفلتر</div>'}
+    </div>`;
+}
+
+function renderManagerAdminTab() {
   const pendingCnt = _MGR_REQUESTS.filter(r => r.status === 'pending').length;
-  const list = _MGR_REQ_FILTER === 'pending' ? _MGR_REQUESTS.filter(r => r.status === 'pending') : _MGR_REQUESTS;
+  const coaches = (COACH_DATA && Array.isArray(COACH_DATA.coachesList)) ? COACH_DATA.coachesList : [];
+  const reqList = _MGR_REQ_FILTER === 'pending' ? _MGR_REQUESTS.filter(r => r.status === 'pending') : _MGR_REQUESTS;
+  const ntcList = _MGR_STORY_COACH === 'all' ? _MGR_NOTICES : _MGR_NOTICES.filter(n => String(n.targetCoachKey) === String(_MGR_STORY_COACH));
+
+  return `
+    <div class="card">
+      <div class="card-title"><span>⚖️ الحالات الإدارية والجزاءات</span><span class="badge ${pendingCnt > 0 ? 'b-yellow' : 'b-green'}">${pendingCnt} طلب معلّق</span></div>
+      <div class="grid-2" style="margin-bottom:12px">
+        <button class="btn btn-sm ${_MGR_ADMIN_SUB==='reqs'?'btn-primary':''}" onclick="_MGR_ADMIN_SUB='reqs';render()">📋 طلبات الإجازات (${pendingCnt})</button>
+        <button class="btn btn-sm ${_MGR_ADMIN_SUB==='log'?'btn-primary':''}" onclick="_MGR_ADMIN_SUB='log';render()">⚖️ الجزاءات ولفت النظر (${_MGR_NOTICES.length})</button>
+      </div>
+
+      ${_MGR_ADMIN_SUB === 'reqs' ? `
+        <div class="grid-2" style="margin-bottom:10px">
+          <button class="btn btn-sm ${_MGR_REQ_FILTER==='pending'?'btn-primary':''}" onclick="_MGR_REQ_FILTER='pending';render()">⏳ المعلّقة (${pendingCnt})</button>
+          <button class="btn btn-sm ${_MGR_REQ_FILTER==='all'?'btn-primary':''}" onclick="_MGR_REQ_FILTER='all';render()">📚 الكل (${_MGR_REQUESTS.length})</button>
+        </div>
+        ${reqList.length ? reqList.map(r => `
+          <div style="padding:10px;border-radius:10px;margin-bottom:8px;background:rgba(15,23,42,0.55);border:1px solid var(--border)">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:4px">
+              <strong>👤 ${esc(r.coachName || '-')}</strong>
+              <span class="badge ${r.status==='approved'?'b-green':(r.status==='rejected'?'b-red':'b-yellow')}">${r.status==='approved'?'مقبول':(r.status==='rejected'?'مرفوض':'معلّق')}</span>
+            </div>
+            <div style="font-size:12.5px;margin-bottom:3px">${esc(r.typeLabel || r.type)}${r.amount ? ` — <strong>${Number(r.amount).toLocaleString()} ج.م</strong>` : ''}${r.minutes ? ` — ${r.minutes} د` : ''} • <span class="muted">${esc(r.date || '')}</span></div>
+            <div class="muted" style="font-size:12px;margin-bottom:8px">${esc(r.reason || '')}</div>
+            ${r.status === 'pending' ? `
+              <div class="grid-2">
+                <button class="btn btn-sm btn-primary" onclick="decideCoachRequestFromMobile('${esc(r.id)}','approved')">✅ موافقة</button>
+                <button class="btn btn-sm" style="border-color:rgba(239,68,68,.55);color:#fca5a5" onclick="decideCoachRequestFromMobile('${esc(r.id)}','rejected')">❌ رفض</button>
+              </div>
+            ` : `<div class="muted" style="font-size:11px">القرار: ${esc(r.adminNote || '-')}</div>`}
+          </div>
+        `).join('') : '<div class="muted" style="text-align:center;padding:16px">لا توجد طلبات في هذه القائمة حالياً</div>'}
+      ` : `
+        <select style="margin-bottom:10px" onchange="_MGR_STORY_COACH=this.value;render()">
+          <option value="all" ${_MGR_STORY_COACH==='all'?'selected':''}>كل الكباتن (${_MGR_NOTICES.length})</option>
+          ${coaches.map(c => `<option value="${esc(c.key)}" ${_MGR_STORY_COACH===c.key?'selected':''}>${esc(c.name)}</option>`).join('')}
+        </select>
+        ${ntcList.length ? ntcList.map(n => `
+          <div style="padding:10px;border-radius:10px;margin-bottom:8px;background:rgba(15,23,42,0.55);border-right:3px solid ${n.severity==='praise'?'#22c55e':((n.severity==='violation'||n.severity==='penalty')?'#ef4444':'#f59e0b')}">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:4px">
+              <strong>👤 ${esc(n.coachName || '-')}</strong>
+              <span class="badge ${n.severity==='praise'?'b-green':((n.severity==='violation'||n.severity==='penalty')?'b-red':'b-yellow')}">${n.severity==='penalty'?('⚖️ جزاء ' + formatPenDays(n.penaltyDays)):(n.severity==='praise'?'🌟 إشادة':(n.severity==='violation'?'🚨 مخالفة':'⚠️ لفت نظر'))}</span>
+            </div>
+            <div class="muted" style="font-size:11.5px;margin-bottom:4px">${esc(n.kpiAxis || 'عام')} • ${esc(n.date || '')}</div>
+            <div style="font-size:13px;margin-bottom:6px">${esc(n.reason || '')}</div>
+            <div style="font-size:11px">${n.readByCoach ? `<span style="color:#4ade80">👁️ اطلع عليها الكابتن ${n.readAt ? '(' + esc(String(n.readAt).slice(0,16).replace('T',' ')) + ')' : ''}</span>` : `<span class="muted">⏳ لم يقرأها الكابتن بعد</span>`}</div>
+          </div>
+        `).join('') : '<div class="muted" style="text-align:center;padding:16px">لا توجد جزاءات أو ملاحظات في هذه الدورة بعد</div>'}
+      `}
+    </div>`;
+}
+
+function renderManagerSummaryTab() {
+  const dt = _MGR_SUMMARY_DATE || getLocalDateStr();
+  const coaches = (COACH_DATA && Array.isArray(COACH_DATA.coachesList)) ? COACH_DATA.coachesList : [];
+  const rows = coaches.map(co => ({ co, st: getCoachDayStatus(co, dt) }));
+  const inCnt = rows.filter(x => x.st.state === 'in_shift').length;
+  const endCnt = rows.filter(x => x.st.state === 'ended').length;
+  const leaveCnt = rows.filter(x => x.st.state === 'leave').length;
+  const absCnt = rows.filter(x => x.st.state === 'absent').length;
+
   return `
     <div class="card">
       <div class="card-title">
-        <span>📋 طلبات الكباتن (إجازات / أذونات / سلف)</span>
-        <span class="badge ${pendingCnt > 0 ? 'b-yellow' : 'b-green'}">${pendingCnt} معلّق</span>
+        <span>📊 ملخص الحضور والانصراف</span>
+        <input type="date" class="input" style="width:auto;padding:4px 8px;margin:0;font-size:12px" value="${esc(dt)}" onchange="_MGR_SUMMARY_DATE=this.value;render()">
       </div>
-      <div class="grid-2" style="margin-bottom:10px">
-        <button class="btn btn-sm ${_MGR_REQ_FILTER==='pending'?'btn-primary':''}" onclick="_MGR_REQ_FILTER='pending';render()">⏳ المعلّقة (${pendingCnt})</button>
-        <button class="btn btn-sm ${_MGR_REQ_FILTER==='all'?'btn-primary':''}" onclick="_MGR_REQ_FILTER='all';render()">📚 الكل (${_MGR_REQUESTS.length})</button>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;font-size:12px">
+        <span class="badge b-green">🟢 في الشيفت: ${inCnt}</span>
+        <span class="badge b-red">🔴 انتهى: ${endCnt}</span>
+        <span class="badge b-yellow">🟡 إجازة: ${leaveCnt}</span>
+        <span class="badge b-yellow">🟡 لم يبصم: ${absCnt}</span>
       </div>
-      ${list.length ? list.map(r => `
-        <div style="padding:10px;border-radius:10px;margin-bottom:8px;background:rgba(15,23,42,0.55);border:1px solid var(--border)">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:4px">
-            <strong>👤 ${esc(r.coachName || '-')}</strong>
-            <span class="badge ${r.status==='approved'?'b-green':(r.status==='rejected'?'b-red':'b-yellow')}">${r.status==='approved'?'مقبول':(r.status==='rejected'?'مرفوض':'معلّق')}</span>
-          </div>
-          <div style="font-size:12.5px;margin-bottom:3px">${esc(r.typeLabel || r.type)}${r.amount ? ` — <strong>${Number(r.amount).toLocaleString()} ج.م</strong>` : ''}${r.minutes ? ` — ${r.minutes} د` : ''} • <span class="muted">${esc(r.date || '')}</span></div>
-          <div class="muted" style="font-size:12px;margin-bottom:8px">${esc(r.reason || '')}</div>
-          ${r.status === 'pending' ? `
-            <div class="grid-2">
-              <button class="btn btn-sm btn-primary" onclick="decideCoachRequestFromMobile('${esc(r.id)}','approved')">✅ موافقة</button>
-              <button class="btn btn-sm" style="border-color:rgba(239,68,68,.55);color:#fca5a5" onclick="decideCoachRequestFromMobile('${esc(r.id)}','rejected')">❌ رفض</button>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>الكابتن</th><th>الحالة</th><th>المواعيد</th></tr></thead>
+          <tbody>
+            ${rows.map(({ co, st }) => `
+              <tr>
+                <td><span class="lamp ${st.lamp}" style="vertical-align:middle;margin-left:6px"></span><strong>${esc(co.name)}</strong></td>
+                <td>${esc(st.label)}</td>
+                <td dir="ltr" style="text-align:right;font-family:monospace;font-size:12px">${esc(st.timeText)}</td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      </div>
+      <div class="grid-2" style="margin-top:12px">
+        <button class="btn btn-sm" onclick="copyDailySummary()">📋 نسخ الملخص</button>
+        <button class="btn btn-sm btn-primary" onclick="shareDailySummaryWhatsApp()">💬 إرسال واتساب</button>
+      </div>
+    </div>`;
+}
+
+function renderCoachAdminTab() {
+  const d = COACH_DATA, vis = getVis();
+  const allNotices = (Array.isArray(d.notices) ? d.notices : []).filter(n => isNoticeInActiveCycle(n, d));
+  const penNotices = allNotices.filter(n => n.severity === 'penalty');
+  const storyNotices = allNotices.filter(n => n.severity !== 'penalty');
+  const hrPens = (Array.isArray(d.penalties) ? d.penalties : []).filter(pn => !penNotices.some(n => n.id === pn.sourceNoticeId));
+  const reqs = getMergedRequests();
+
+  return `
+    <div class="card" style="border-color:rgba(239,68,68,0.45)">
+      <div class="card-title"><span>⚖️ الجزاءات المسجلة (دورة ${esc(d.month || '')})</span><span class="badge ${(penNotices.length + hrPens.length) > 0 ? 'b-red' : 'b-green'}">${penNotices.length + hrPens.length}</span></div>
+      ${(penNotices.length || hrPens.length) ? `
+        ${penNotices.map(n => `
+          <div style="padding:10px;border-radius:10px;margin-bottom:8px;background:rgba(15,23,42,0.55);border-right:3px solid #ef4444">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+              <span class="badge b-red">⚖️ جزاء ${formatPenDays(n.penaltyDays)}</span>
+              <span class="muted" style="font-size:11px">${esc(n.date || '')}</span>
             </div>
-          ` : `<div class="muted" style="font-size:11px">القرار: ${esc(r.adminNote || '-')}</div>`}
-        </div>
-      `).join('') : '<div class="muted" style="text-align:center;padding:16px">لا توجد طلبات في هذه القائمة حالياً</div>'}
-    </div>`;
-}
-
-function renderManagerNoticeTab() {
-  const coaches = (COACH_DATA && Array.isArray(COACH_DATA.coachesList)) ? COACH_DATA.coachesList : [];
-  const axes = (COACH_DATA && Array.isArray(COACH_DATA.kpiAxes)) ? COACH_DATA.kpiAxes : [];
-  const today = getLocalDateStr();
-  return `
-    <div class="card">
-      <div class="card-title"><span>📌 إرسال لفت نظر / مخالفة / إشادة</span></div>
-      <div class="muted" style="font-size:11.5px;margin-bottom:10px">تظهر فوراً في «قصة الشهر» لدى الكابتن المختار فقط، وتُوثّق في تقييم KPI آخر الشهر في الـ HR.</div>
-      <label class="label">اختر الكابتن</label>
-      <select id="mgr-ntc-coach">
-        ${coaches.map(c => `<option value="${esc(c.key)}" data-cid="${esc(c.coachId || '')}" data-name="${esc(c.name)}">${esc(c.name)} (${c.type==='freelance'?'فري لانس':'بصمة ' + esc(c.fingerprintId || '-')})</option>`).join('')}
-      </select>
-      <label class="label">النوع</label>
-      <select id="mgr-ntc-sev">
-        <option value="warn">⚠️ لفت نظر</option>
-        <option value="violation">🚨 مخالفة / إنذار</option>
-        <option value="praise">🌟 إشادة وتقدير</option>
-      </select>
-      <label class="label">بند الـ KPI المرتبط</label>
-      <select id="mgr-ntc-axis">
-        <option value="عام / الالتزام والسلوك">عام / الالتزام والسلوك</option>
-        ${axes.map(ax => `<option value="${esc(ax.name)}">${esc(ax.name)}</option>`).join('')}
-      </select>
-      <label class="label">التاريخ</label>
-      <input id="mgr-ntc-date" type="date" class="input" value="${today}">
-      <label class="label">السبب والتفاصيل</label>
-      <textarea id="mgr-ntc-reason" rows="3" class="input" placeholder="اكتب السبب بوضوح (يظهر للكابتن وفي تقييم KPI)..."></textarea>
-      <button class="btn btn-primary btn-block" style="margin-top:14px;padding:12px" onclick="sendNoticeFromMobile()">📤 إرسال لقصة الشهر الآن</button>
-    </div>`;
-}
-
-function renderManagerStoryTab() {
-  const coaches = (COACH_DATA && Array.isArray(COACH_DATA.coachesList)) ? COACH_DATA.coachesList : [];
-  const filtered = _MGR_STORY_COACH === 'all' ? _MGR_NOTICES : _MGR_NOTICES.filter(n => String(n.targetCoachKey) === String(_MGR_STORY_COACH));
-  return `
-    <div class="card">
-      <div class="card-title"><span>📖 متابعة قصص الشهر (${filtered.length})</span><span class="badge b-blue">${esc(COACH_DATA.month || '')}</span></div>
-      <select style="margin-bottom:10px" onchange="_MGR_STORY_COACH=this.value;render()">
-        <option value="all" ${_MGR_STORY_COACH==='all'?'selected':''}>كل الكباتن (${_MGR_NOTICES.length})</option>
-        ${coaches.map(c => `<option value="${esc(c.key)}" ${_MGR_STORY_COACH===c.key?'selected':''}>${esc(c.name)}</option>`).join('')}
-      </select>
-      ${filtered.length ? filtered.map(n => `
-        <div style="padding:10px;border-radius:10px;margin-bottom:8px;background:rgba(15,23,42,0.55);border-right:3px solid ${n.severity==='praise'?'#22c55e':(n.severity==='violation'?'#ef4444':'#f59e0b')}">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:4px">
-            <strong>👤 ${esc(n.coachName || '-')}</strong>
-            <span class="badge ${n.severity==='praise'?'b-green':(n.severity==='violation'?'b-red':'b-yellow')}">${n.severity==='praise'?'🌟 إشادة':(n.severity==='violation'?'🚨 مخالفة':'⚠️ لفت نظر')}</span>
+            <div style="font-size:13px;margin-bottom:8px">${esc(n.reason || '')}</div>
+            ${n.readByCoach
+              ? `<div class="muted" style="font-size:11px;color:#4ade80">👁️ تم الاطلاع</div>`
+              : `<button class="btn btn-sm btn-primary" onclick="acknowledgeCoachNotice('${esc(n.id)}')">👁️ تم الاطلاع</button>`}
           </div>
-          <div class="muted" style="font-size:11.5px;margin-bottom:4px">${esc(n.kpiAxis || 'عام')} • ${esc(n.date || '')}</div>
-          <div style="font-size:13px;margin-bottom:6px">${esc(n.reason || '')}</div>
-          <div style="font-size:11px">${n.readByCoach ? `<span style="color:#4ade80">👁️ اطلع عليها الكابتن ${n.readAt ? '(' + esc(String(n.readAt).slice(0,16).replace('T',' ')) + ')' : ''}</span>` : `<span class="muted">⏳ لم يقرأها الكابتن بعد</span>`}</div>
+        `).join('')}
+        ${hrPens.map(pn => `
+          <div style="padding:10px;border-radius:10px;margin-bottom:8px;background:rgba(15,23,42,0.55);border-right:3px solid #ef4444">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+              <span class="badge b-red">${pn.kind==='penalty_days' ? ('⚖️ جزاء ' + formatPenDays(pn.days)) : ('⚖️ خصم ' + fmtMoney(pn.amount))}</span>
+              <span class="muted" style="font-size:11px">${esc(pn.date || '')}</span>
+            </div>
+            <div style="font-size:13px">${esc(pn.reason || '')}</div>
+          </div>
+        `).join('')}
+      ` : '<div class="muted">لا توجد جزاءات مسجلة عليك خلال هذه الدورة — استمر! 💪</div>'}
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>📖 قصة الشهر (لفت النظر والإشادات)</span><span class="badge b-blue">${storyNotices.length}</span></div>
+      ${storyNotices.length ? storyNotices.map(n => `
+        <div style="padding:10px;border-radius:10px;margin-bottom:8px;background:rgba(15,23,42,0.55);border-right:3px solid ${n.severity==='praise'?'#22c55e':(n.severity==='violation'?'#ef4444':'#f59e0b')}">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+            <span class="badge ${n.severity==='praise'?'b-green':(n.severity==='violation'?'b-red':'b-yellow')}">${n.severity==='praise'?'🌟 إشادة':(n.severity==='violation'?'🚨 مخالفة':'⚠️ لفت نظر')}</span>
+            <span class="muted" style="font-size:11px">${esc(n.date || '')}</span>
+          </div>
+          <div style="font-weight:800;font-size:12px;margin-bottom:3px">${esc(n.kpiAxis || 'عام')}</div>
+          <div style="font-size:13px;margin-bottom:8px">${esc(n.reason || '')}</div>
+          ${n.readByCoach
+            ? `<div class="muted" style="font-size:11px;color:#4ade80">👁️ تم الاطلاع</div>`
+            : `<button class="btn btn-sm btn-primary" onclick="acknowledgeCoachNotice('${esc(n.id)}')">👁️ تم الاطلاع</button>`}
         </div>
-      `).join('') : '<div class="muted" style="text-align:center;padding:16px">لا توجد ملاحظات مسجلة في هذه الدورة بعد</div>'}
-    </div>`;
+      `).join('') : '<div class="muted">لا توجد ملاحظات أو لفت نظر مسجلة لك خلال هذه الدورة.</div>'}
+    </div>
+
+    ${vis.showRequests ? `
+      <div class="card">
+        <div class="card-title"><span>📋 طلباتي للإدارة (${reqs.length})</span><button class="btn btn-sm btn-primary" onclick="ACTIVE_TAB='req';render()">+ طلب إجازة/إذن</button></div>
+        ${reqs.length ? reqs.map(r => `
+          <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--border)">
+            <div><strong>${esc(r.typeLabel)}</strong> <span class="muted">(${esc(r.date)})</span><div class="muted">${esc(r.reason)}</div>${r.adminNote ? `<div style="font-size:11px;color:#38bdf8">رد الإدارة: ${esc(r.adminNote)}</div>` : ''}</div>
+            <span class="badge ${r.status==='approved'?'b-green':(r.status==='rejected'?'b-red':'b-yellow')}">${r.status==='approved'?'مقبول':(r.status==='rejected'?'مرفوض':'معلق')}</span>
+          </div>
+        `).join('') : '<div class="muted">لم ترسل أي طلبات بعد</div>'}
+      </div>
+    ` : ''}`;
 }
 
 function render() {
@@ -1245,18 +1523,18 @@ function render() {
   }
   const c = COACH_DATA.coach;
   if (c && c.type === 'manager') {
-    if (!['mgr_reqs', 'mgr_notice', 'mgr_story'].includes(ACTIVE_TAB)) ACTIVE_TAB = 'mgr_reqs';
+    if (!['mgr_team', 'mgr_admin', 'mgr_summary'].includes(ACTIVE_TAB)) ACTIVE_TAB = 'mgr_team';
     const pendingCnt = _MGR_REQUESTS.filter(r => r.status === 'pending').length;
-    const mgrBody = ACTIVE_TAB === 'mgr_reqs'
-      ? renderManagerReqsTab()
-      : (ACTIVE_TAB === 'mgr_notice' ? renderManagerNoticeTab() : renderManagerStoryTab());
+    const mgrBody = ACTIVE_TAB === 'mgr_team'
+      ? renderManagerTeamTab()
+      : (ACTIVE_TAB === 'mgr_admin' ? renderManagerAdminTab() : renderManagerSummaryTab());
     root.innerHTML = `
       <div class="topbar" style="border-bottom:1px solid rgba(250,204,21,0.35)">
         <div class="brand">
           <div class="logo-box" style="background:linear-gradient(135deg,#f59e0b,#eab308)"><span class="fl" style="color:#0f172a">👑</span><span class="sub" style="color:#0f172a">ADMIN</span></div>
           <div>
-            <div style="font-weight:900;font-size:15px">${esc(c.name)}</div>
-            <div class="muted">حساب المدير • ${esc(COACH_DATA.branch || '')}</div>
+            <div style="font-weight:900;font-size:15px">${esc(c.name)} <span class="badge b-yellow" style="font-size:9.5px">v${APP_VERSION}</span></div>
+            <div class="muted">لوحة المدير • ${esc(COACH_DATA.branch || '')}</div>
           </div>
         </div>
         <div style="display:flex;gap:6px">
@@ -1266,17 +1544,18 @@ function render() {
       </div>
       ${mgrBody}
       <nav class="bottom-nav">
-        <button class="nav-btn ${ACTIVE_TAB==='mgr_reqs'?'active':''}" onclick="ACTIVE_TAB='mgr_reqs';render()"><span class="ico">📋</span><span>الطلبات${pendingCnt ? ' (' + pendingCnt + ')' : ''}</span></button>
-        <button class="nav-btn ${ACTIVE_TAB==='mgr_notice'?'active':''}" onclick="ACTIVE_TAB='mgr_notice';render()"><span class="ico">📌</span><span>لفت نظر</span></button>
-        <button class="nav-btn ${ACTIVE_TAB==='mgr_story'?'active':''}" onclick="ACTIVE_TAB='mgr_story';render()"><span class="ico">📖</span><span>قصص الشهر</span></button>
+        <button class="nav-btn ${ACTIVE_TAB==='mgr_team'?'active':''}" onclick="ACTIVE_TAB='mgr_team';render()"><span class="ico">👥</span><span>الكباتن</span></button>
+        <button class="nav-btn ${ACTIVE_TAB==='mgr_admin'?'active':''}" onclick="ACTIVE_TAB='mgr_admin';render()"><span class="ico">⚖️</span><span>الإدارية${pendingCnt ? ' (' + pendingCnt + ')' : ''}</span></button>
+        <button class="nav-btn ${ACTIVE_TAB==='mgr_summary'?'active':''}" onclick="ACTIVE_TAB='mgr_summary';render()"><span class="ico">📊</span><span>ملخص اليوم</span></button>
       </nav>`;
     return;
   }
+
   const vis = getVis();
   const showPtTab = vis.showPtPaid || vis.showPtActive;
   if (ACTIVE_TAB === 'payslip' && !vis.showPayroll) ACTIVE_TAB = 'home';
   if (ACTIVE_TAB === 'pt' && !showPtTab) ACTIVE_TAB = 'home';
-  if (ACTIVE_TAB === 'req' && !vis.showRequests) ACTIVE_TAB = 'home';
+  if (ACTIVE_TAB === 'req' && !vis.showRequests) ACTIVE_TAB = 'admin';
 
   let body = '';
   const showCheckinTab = vis.showAttendanceCheckin && c.type === 'staff';
@@ -1285,14 +1564,17 @@ function render() {
   else if (ACTIVE_TAB === 'checkin') body = renderCheckinTab();
   else if (ACTIVE_TAB === 'payslip') body = renderPayslipTab();
   else if (ACTIVE_TAB === 'pt') body = renderPtTab();
+  else if (ACTIVE_TAB === 'admin') body = renderCoachAdminTab();
   else body = renderRequestTab();
+
+  const unreadAdmin = (Array.isArray(COACH_DATA.notices) ? COACH_DATA.notices : []).filter(n => isNoticeInActiveCycle(n, COACH_DATA) && !n.readByCoach).length;
 
   root.innerHTML = `
     <div class="topbar">
       <div class="brand">
         <div class="logo-box"><span class="fl">FL</span><span class="sub">COACH</span></div>
         <div>
-          <div style="font-weight:900;font-size:15px">${esc(c.name)}</div>
+          <div style="font-weight:900;font-size:15px">${esc(c.name)} <span class="badge b-green" style="font-size:9.5px">v${APP_VERSION}</span></div>
           <div class="muted">${esc(c.role)} • ${esc(COACH_DATA.branch)}</div>
         </div>
       </div>
@@ -1307,12 +1589,17 @@ function render() {
       ${showCheckinTab ? `<button class="nav-btn ${ACTIVE_TAB==='checkin'?'active':''}" onclick="ACTIVE_TAB='checkin';render()"><span class="ico">📸</span><span>بصمة</span></button>` : ''}
       ${vis.showPayroll ? `<button class="nav-btn ${ACTIVE_TAB==='payslip'?'active':''}" onclick="ACTIVE_TAB='payslip';render()"><span class="ico">💰</span><span>الكشف</span></button>` : ''}
       ${showPtTab ? `<button class="nav-btn ${ACTIVE_TAB==='pt'?'active':''}" onclick="ACTIVE_TAB='pt';render()"><span class="ico">🏋️</span><span>البرايفت</span></button>` : ''}
-      ${vis.showRequests ? `<button class="nav-btn ${ACTIVE_TAB==='req'?'active':''}" onclick="ACTIVE_TAB='req';render()"><span class="ico">📝</span><span>تقديم طلب</span></button>` : ''}
+      <button class="nav-btn ${(ACTIVE_TAB==='admin'||ACTIVE_TAB==='req')?'active':''}" onclick="ACTIVE_TAB='admin';render()"><span class="ico">⚖️</span><span>الإدارية${unreadAdmin ? ' (' + unreadAdmin + ')' : ''}</span></button>
     </nav>`;
 }
 
 if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
-  navigator.serviceWorker.register('./sw.js').catch(() => {});
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!window._flSwReloaded) { window._flSwReloaded = true; location.reload(); }
+  });
+  navigator.serviceWorker.register('./sw.js').then(reg => {
+    try { reg.update(); } catch (e) {}
+  }).catch(() => {});
 }
 
 // Auto-load cached session or auto-sync if PIN saved
@@ -1324,7 +1611,8 @@ if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
       if (cached.coach.type === 'manager') {
         _MGR_REQUESTS = Array.isArray(cached.requests) ? cached.requests : [];
         _MGR_NOTICES = Array.isArray(cached.notices) ? cached.notices : [];
-        ACTIVE_TAB = 'mgr_reqs';
+        _MGR_PUNCHES = Array.isArray(cached._cachedPunches) ? cached._cachedPunches : [];
+        ACTIVE_TAB = 'mgr_team';
       }
     }
   } catch (e) {}
